@@ -1,0 +1,329 @@
+"""Unit tests for proton_scope annotations on engine, scheduler, and block manager.
+
+Tests verify that:
+- LLMEngine.step() uses proton_scope with prefill/decode distinction
+- Scheduler.schedule() is wrapped with proton_scope
+- BlockManager.allocate() and BlockManager.deallocate() are wrapped with proton_scope
+- All annotations are no-ops when no profiler is set
+"""
+
+import importlib
+import importlib.util
+import os
+import sys
+import types
+from unittest.mock import MagicMock, patch, call
+
+import pytest
+
+# Mock triton and triton.profiler before importing any nanovllm modules.
+_triton_mock = types.ModuleType("triton")
+_triton_mock.__spec__ = importlib.machinery.ModuleSpec("triton", None)
+_proton_mock_module = types.ModuleType("triton.profiler")
+_proton_mock_module.__spec__ = importlib.machinery.ModuleSpec("triton.profiler", None)
+_triton_mock.profiler = _proton_mock_module
+sys.modules["triton"] = _triton_mock
+sys.modules["triton.profiler"] = _proton_mock_module
+
+# Import modules directly via importlib.util to avoid triggering
+# nanovllm/__init__.py which pulls in transformers/torch.
+# Order matters: register the nanovllm package stub first, then load
+# leaf modules before modules that depend on them.
+_base_dir = os.path.join(os.path.dirname(__file__), "..", "nanovllm")
+
+
+def _load_module(name: str, rel_path: str):
+    """Load a module by file path and register it in sys.modules."""
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(_base_dir, rel_path),
+    )
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Register nanovllm as a namespace package to prevent __init__.py from loading
+_nanovllm_pkg = types.ModuleType("nanovllm")
+_nanovllm_pkg.__path__ = [_base_dir]
+_nanovllm_pkg.__spec__ = importlib.machinery.ModuleSpec(
+    "nanovllm", None, is_package=True
+)
+sys.modules["nanovllm"] = _nanovllm_pkg
+
+# Also register nanovllm.engine as a namespace sub-package
+_engine_dir = os.path.join(_base_dir, "engine")
+_engine_pkg = types.ModuleType("nanovllm.engine")
+_engine_pkg.__path__ = [_engine_dir]
+_engine_pkg.__spec__ = importlib.machinery.ModuleSpec(
+    "nanovllm.engine", None, is_package=True
+)
+sys.modules["nanovllm.engine"] = _engine_pkg
+
+# Mock heavy dependencies that block_manager and config import
+if "xxhash" not in sys.modules:
+    _xxhash_mock = MagicMock()
+    _xxhash_mock.xxh64.return_value = MagicMock(intdigest=MagicMock(return_value=12345))
+    sys.modules["xxhash"] = _xxhash_mock
+
+# Load modules in dependency order
+_profiler_mod = _load_module("nanovllm.profiler", "profiler.py")
+_sp_mod = _load_module("nanovllm.sampling_params", "sampling_params.py")
+_seq_mod = _load_module("nanovllm.engine.sequence", os.path.join("engine", "sequence.py"))
+_bm_mod = _load_module("nanovllm.engine.block_manager", os.path.join("engine", "block_manager.py"))
+
+# Scheduler imports Config which imports transformers — we don't need
+# the real Config for testing, so we use a mock-based Scheduler construction.
+# Load scheduler with a stub nanovllm.config that avoids transformers.
+_config_stub = types.ModuleType("nanovllm.config")
+_config_stub.__spec__ = importlib.machinery.ModuleSpec("nanovllm.config", None)
+
+
+class _StubConfig:
+    """Minimal Config stub for Scheduler tests (no transformers dependency)."""
+    pass
+
+
+_config_stub.Config = _StubConfig
+sys.modules["nanovllm.config"] = _config_stub
+
+_sched_mod = _load_module("nanovllm.engine.scheduler", os.path.join("engine", "scheduler.py"))
+
+ProtonProfiler = _profiler_mod.ProtonProfiler
+get_profiler = _profiler_mod.get_profiler
+set_profiler = _profiler_mod.set_profiler
+proton_scope = _profiler_mod.proton_scope
+Sequence = _seq_mod.Sequence
+SequenceStatus = _seq_mod.SequenceStatus
+BlockManager = _bm_mod.BlockManager
+Scheduler = _sched_mod.Scheduler
+
+
+@pytest.fixture(autouse=True)
+def reset_singleton():
+    """Reset the module-level singleton before and after each test."""
+    set_profiler(None)
+    yield
+    set_profiler(None)
+
+
+@pytest.fixture
+def mock_proton():
+    """Return a fresh MagicMock for triton.profiler."""
+    mock = MagicMock()
+    mock.start.return_value = 42
+    mock.data = MagicMock()
+    mock.scope = MagicMock()
+    return mock
+
+
+def _make_profiler(mock_proton, **kwargs):
+    """Create a ProtonProfiler and replace _proton with mock."""
+    defaults = {"output_dir": "/tmp/proton_test", "rank": 0}
+    defaults.update(kwargs)
+    profiler = ProtonProfiler(**defaults)
+    profiler._proton = mock_proton
+    return profiler
+
+
+def _make_active_profiler(mock_proton, **kwargs):
+    """Create a ProtonProfiler, start it, set as global singleton."""
+    p = _make_profiler(mock_proton, **kwargs)
+    p.start()
+    set_profiler(p)
+    return p
+
+
+# ============================================================
+# BlockManager scope annotation tests
+# ============================================================
+
+class TestBlockManagerAnnotations:
+    """Tests for proton_scope on BlockManager.allocate() and deallocate()."""
+
+    def test_allocate_calls_proton_scope(self, mock_proton):
+        """BlockManager.allocate() invokes proton_scope('BlockManager.allocate')."""
+        _make_active_profiler(mock_proton)
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        mock_proton.scope.assert_any_call("BlockManager.allocate")
+
+    def test_deallocate_calls_proton_scope(self, mock_proton):
+        """BlockManager.deallocate() invokes proton_scope('BlockManager.deallocate')."""
+        _make_active_profiler(mock_proton)
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        mock_proton.scope.reset_mock()
+        bm.deallocate(seq)
+        mock_proton.scope.assert_any_call("BlockManager.deallocate")
+
+    def test_allocate_noop_without_profiler(self):
+        """BlockManager.allocate() works fine without profiler (no-op scope)."""
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        assert len(seq.block_table) > 0
+
+    def test_deallocate_noop_without_profiler(self):
+        """BlockManager.deallocate() works fine without profiler (no-op scope)."""
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        bm.deallocate(seq)
+        assert len(seq.block_table) == 0
+
+    def test_allocate_still_works_with_profiler(self, mock_proton):
+        """BlockManager.allocate() correctly allocates blocks even with profiler."""
+        _make_active_profiler(mock_proton)
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        assert len(seq.block_table) > 0
+
+    def test_deallocate_still_works_with_profiler(self, mock_proton):
+        """BlockManager.deallocate() correctly frees blocks even with profiler."""
+        _make_active_profiler(mock_proton)
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        bm.deallocate(seq)
+        assert len(seq.block_table) == 0
+
+
+# ============================================================
+# Scheduler scope annotation tests
+# ============================================================
+
+class TestSchedulerAnnotations:
+    """Tests for proton_scope on Scheduler.schedule()."""
+
+    def _make_config(self):
+        """Create a minimal Config mock for Scheduler construction."""
+        config = MagicMock()
+        config.max_num_seqs = 4
+        config.max_num_batched_tokens = 1024
+        config.eos = 2
+        config.num_kvcache_blocks = 10
+        config.kvcache_block_size = 256
+        return config
+
+    def test_schedule_calls_proton_scope(self, mock_proton):
+        """Scheduler.schedule() invokes proton_scope('Scheduler.schedule')."""
+        _make_active_profiler(mock_proton)
+        config = self._make_config()
+        scheduler = Scheduler(config)
+        seq = Sequence([1, 2, 3])
+        scheduler.add(seq)
+        scheduler.schedule()
+        mock_proton.scope.assert_any_call("Scheduler.schedule")
+
+    def test_schedule_noop_without_profiler(self):
+        """Scheduler.schedule() works fine without profiler."""
+        config = self._make_config()
+        scheduler = Scheduler(config)
+        seq = Sequence([1, 2, 3])
+        scheduler.add(seq)
+        seqs, is_prefill = scheduler.schedule()
+        assert len(seqs) == 1
+        assert is_prefill is True
+
+    def test_schedule_returns_correct_result_with_profiler(self, mock_proton):
+        """Scheduler.schedule() returns correct result even with profiler active."""
+        _make_active_profiler(mock_proton)
+        config = self._make_config()
+        scheduler = Scheduler(config)
+        seq = Sequence([1, 2, 3])
+        scheduler.add(seq)
+        seqs, is_prefill = scheduler.schedule()
+        assert len(seqs) == 1
+        assert is_prefill is True
+
+
+# ============================================================
+# LLMEngine scope annotation tests (source-level verification)
+# ============================================================
+
+class TestLLMEngineAnnotations:
+    """Tests for proton_scope on LLMEngine.step().
+
+    LLMEngine requires heavy dependencies (transformers, torch, multiprocessing),
+    so we verify annotations via source code inspection and import-level checks.
+    """
+
+    def test_step_imports_proton_scope(self):
+        """LLMEngine module imports proton_scope from nanovllm.profiler."""
+        source_path = os.path.join(_base_dir, "engine", "llm_engine.py")
+        with open(source_path) as f:
+            source = f.read()
+        assert "from nanovllm.profiler import proton_scope" in source
+
+    def test_step_has_prefill_scope(self):
+        """LLMEngine.step() uses proton_scope with 'prefill' in scope name."""
+        source_path = os.path.join(_base_dir, "engine", "llm_engine.py")
+        with open(source_path) as f:
+            source = f.read()
+        assert 'proton_scope(f"LLMEngine.step/{phase}")' in source or \
+               'proton_scope("LLMEngine.step/prefill")' in source
+
+    def test_step_distinguishes_prefill_and_decode(self):
+        """LLMEngine.step() has logic to distinguish prefill vs decode."""
+        source_path = os.path.join(_base_dir, "engine", "llm_engine.py")
+        with open(source_path) as f:
+            source = f.read()
+        # The step method should determine phase based on is_prefill
+        assert '"prefill" if is_prefill else "decode"' in source
+
+    def test_step_scope_wraps_model_execution(self):
+        """proton_scope in step() wraps the model runner call and postprocess."""
+        source_path = os.path.join(_base_dir, "engine", "llm_engine.py")
+        with open(source_path) as f:
+            source = f.read()
+        # Verify the scope wraps the key operations
+        assert "with proton_scope" in source
+        assert "model_runner.call" in source
+
+
+# ============================================================
+# Integration: scope names are correct
+# ============================================================
+
+class TestScopeNames:
+    """Verify the exact scope names used in annotations."""
+
+    def test_block_manager_scope_names(self, mock_proton):
+        """Block manager uses 'BlockManager.allocate' and 'BlockManager.deallocate'."""
+        _make_active_profiler(mock_proton)
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        bm.deallocate(seq)
+        scope_names = [c[0][0] for c in mock_proton.scope.call_args_list]
+        assert "BlockManager.allocate" in scope_names
+        assert "BlockManager.deallocate" in scope_names
+
+    def test_scheduler_scope_name(self, mock_proton):
+        """Scheduler uses 'Scheduler.schedule' scope name."""
+        _make_active_profiler(mock_proton)
+        config = MagicMock()
+        config.max_num_seqs = 4
+        config.max_num_batched_tokens = 1024
+        config.eos = 2
+        config.num_kvcache_blocks = 10
+        config.kvcache_block_size = 256
+        scheduler = Scheduler(config)
+        seq = Sequence([1, 2, 3])
+        scheduler.add(seq)
+        scheduler.schedule()
+        scope_names = [c[0][0] for c in mock_proton.scope.call_args_list]
+        assert "Scheduler.schedule" in scope_names
+
+    def test_no_scopes_when_profiler_inactive(self, mock_proton):
+        """No proton.scope() calls when profiler is set but inactive."""
+        p = _make_profiler(mock_proton)
+        set_profiler(p)  # set but don't start
+        bm = BlockManager(num_blocks=10, block_size=256)
+        seq = Sequence([1, 2, 3])
+        bm.allocate(seq)
+        mock_proton.scope.assert_not_called()

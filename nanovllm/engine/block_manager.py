@@ -3,6 +3,7 @@ import xxhash
 import numpy as np
 
 from nanovllm.engine.sequence import Sequence
+from nanovllm.profiler import proton_scope
 
 
 class Block:
@@ -57,6 +58,12 @@ class BlockManager:
         return len(self.free_block_ids) >= seq.num_blocks
 
     def allocate(self, seq: Sequence):
+        """Allocate blocks for a sequence. Annotated with proton_scope."""
+        with proton_scope("BlockManager.allocate"):
+            self._allocate_impl(seq)
+
+    def _allocate_impl(self, seq: Sequence):
+        """Internal allocation logic separated for proton_scope wrapping."""
         assert not seq.block_table
         h = -1
         cache_miss = False
@@ -82,6 +89,12 @@ class BlockManager:
             seq.block_table.append(block_id)
 
     def deallocate(self, seq: Sequence):
+        """Deallocate blocks for a sequence. Annotated with proton_scope."""
+        with proton_scope("BlockManager.deallocate"):
+            self._deallocate_impl(seq)
+
+    def _deallocate_impl(self, seq: Sequence):
+        """Internal deallocation logic separated for proton_scope wrapping."""
         for block_id in reversed(seq.block_table):
             block = self.blocks[block_id]
             block.ref_count -= 1

@@ -10,6 +10,7 @@ from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.profiler import proton_scope
 
 
 class LLMEngine:
@@ -46,9 +47,15 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        """Run one scheduling + model execution step.
+
+        Annotated with proton_scope to distinguish prefill vs decode phases.
+        """
         seqs, is_prefill = self.scheduler.schedule()
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids)
+        phase = "prefill" if is_prefill else "decode"
+        with proton_scope(f"LLMEngine.step/{phase}"):
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            self.scheduler.postprocess(seqs, token_ids)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
         return outputs, num_tokens

@@ -3,6 +3,7 @@ from collections import deque
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.profiler import proton_scope
 
 
 class Scheduler:
@@ -22,6 +23,15 @@ class Scheduler:
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        """Schedule sequences for the next step.
+
+        Annotated with proton_scope for profiling scheduling overhead.
+        """
+        with proton_scope("Scheduler.schedule"):
+            return self._schedule_impl()
+
+    def _schedule_impl(self) -> tuple[list[Sequence], bool]:
+        """Internal scheduling logic separated for proton_scope wrapping."""
         # prefill
         scheduled_seqs = []
         num_seqs = 0
