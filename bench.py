@@ -1,11 +1,23 @@
+import argparse
 import os
 import time
 from random import randint, seed
 from nanovllm import LLM, SamplingParams
+from nanovllm.profiler_cli import (
+    add_profiler_args,
+    create_profiler_from_args,
+    print_profiler_status,
+)
 # from vllm import LLM, SamplingParams
 
 
 def main():
+    parser = argparse.ArgumentParser(description="nano-vllm benchmark")
+    add_profiler_args(parser)
+    args = parser.parse_args()
+
+    profiler = create_profiler_from_args(args)
+
     seed(0)
     num_seqs = 256
     max_input_len = 1024
@@ -20,9 +32,21 @@ def main():
     # prompt_token_ids = [dict(prompt_token_ids=p) for p in prompt_token_ids]
 
     llm.generate(["Benchmark: "], SamplingParams())
+
+    # Start profiling before the timed inference run
+    if profiler is not None:
+        profiler.start()
+
     t = time.time()
     llm.generate(prompt_token_ids, sampling_params, use_tqdm=False)
     t = (time.time() - t)
+
+    # Stop profiling after inference
+    if profiler is not None:
+        profiler.stop()
+        profiler.shutdown()
+        print_profiler_status(profiler)
+
     total_tokens = sum(sp.max_tokens for sp in sampling_params)
     throughput = total_tokens / t
     print(f"Total: {total_tokens}tok, Time: {t:.2f}s, Throughput: {throughput:.2f}tok/s")
