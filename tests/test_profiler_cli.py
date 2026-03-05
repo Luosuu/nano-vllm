@@ -356,3 +356,74 @@ class TestBenchPyCLI:
         with open(bench_path) as f:
             source = f.read()
         assert "profiler.shutdown()" in source
+
+
+class TestExamplePyCLI:
+    """Tests verifying example.py has correct CLI structure via source inspection."""
+
+    @pytest.fixture(autouse=True)
+    def _load_source(self):
+        """Load example.py source once for all tests in this class."""
+        example_path = os.path.join(os.path.dirname(__file__), "..", "example.py")
+        with open(example_path) as f:
+            self.source = f.read()
+
+    def test_imports_profiler_cli(self):
+        """example.py imports from nanovllm.profiler_cli."""
+        assert "from nanovllm.profiler_cli import" in self.source
+
+    def test_imports_add_profiler_args(self):
+        """example.py imports add_profiler_args."""
+        assert "add_profiler_args" in self.source
+
+    def test_imports_create_profiler_from_args(self):
+        """example.py imports create_profiler_from_args."""
+        assert "create_profiler_from_args" in self.source
+
+    def test_imports_print_profiler_status(self):
+        """example.py imports print_profiler_status."""
+        assert "print_profiler_status" in self.source
+
+    def test_uses_argparse(self):
+        """example.py uses argparse for CLI argument parsing."""
+        assert "argparse" in self.source
+        assert "parser.parse_args()" in self.source
+
+    def test_calls_add_profiler_args(self):
+        """example.py calls add_profiler_args to register flags."""
+        assert "add_profiler_args(parser)" in self.source
+
+    def test_calls_create_profiler(self):
+        """example.py calls create_profiler_from_args."""
+        assert "create_profiler_from_args(args)" in self.source
+
+    def test_starts_profiler_before_generate(self):
+        """example.py starts profiler before the generate() call."""
+        start_pos = self.source.find("profiler.start()")
+        generate_pos = self.source.find("llm.generate(")
+        assert start_pos != -1, "profiler.start() not found"
+        assert generate_pos != -1, "llm.generate() not found"
+        assert start_pos < generate_pos, "profiler.start() should be before generate()"
+
+    def test_stops_profiler_after_generate(self):
+        """example.py stops profiler after inference."""
+        generate_pos = self.source.find("llm.generate(")
+        stop_pos = self.source.find("profiler.stop()")
+        assert stop_pos > generate_pos, "profiler.stop() should be after generate()"
+
+    def test_calls_shutdown(self):
+        """example.py calls profiler.shutdown() after stop."""
+        assert "profiler.shutdown()" in self.source
+
+    def test_prints_status(self):
+        """example.py prints profiler status after profiling."""
+        assert "print_profiler_status(profiler)" in self.source
+
+    def test_profiler_lifecycle_order(self):
+        """example.py has correct lifecycle order: start -> generate -> stop -> shutdown -> print."""
+        start_pos = self.source.find("profiler.start()")
+        generate_pos = self.source.find("llm.generate(")
+        stop_pos = self.source.find("profiler.stop()")
+        shutdown_pos = self.source.find("profiler.shutdown()")
+        print_pos = self.source.find("print_profiler_status(profiler)")
+        assert start_pos < generate_pos < stop_pos < shutdown_pos < print_pos
