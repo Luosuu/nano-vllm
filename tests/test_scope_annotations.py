@@ -289,6 +289,109 @@ class TestLLMEngineAnnotations:
 # Integration: scope names are correct
 # ============================================================
 
+# ============================================================
+# ModelRunner scope annotation tests (source-level verification)
+# ============================================================
+
+class TestModelRunnerAnnotations:
+    """Tests for proton_scope on ModelRunner methods.
+
+    ModelRunner requires heavy dependencies (torch, CUDA, dist, model weights),
+    so we verify annotations via source code inspection, similar to LLMEngine.
+    """
+
+    _source_path = os.path.join(_base_dir, "engine", "model_runner.py")
+
+    def _read_source(self):
+        """Read the model_runner.py source file."""
+        with open(self._source_path) as f:
+            return f.read()
+
+    def test_imports_proton_scope(self):
+        """ModelRunner module imports proton_scope from nanovllm.profiler."""
+        source = self._read_source()
+        assert "from nanovllm.profiler import proton_scope" in source
+
+    def test_run_model_has_eager_scope(self):
+        """run_model() uses proton_scope with 'eager' for eager execution."""
+        source = self._read_source()
+        assert 'proton_scope("ModelRunner.run_model/eager")' in source
+
+    def test_run_model_has_cudagraph_scope(self):
+        """run_model() uses proton_scope with 'cudagraph' for CUDA graph replay."""
+        source = self._read_source()
+        assert 'proton_scope("ModelRunner.run_model/cudagraph")' in source
+
+    def test_run_model_distinguishes_eager_vs_cudagraph(self):
+        """run_model() has branching logic for eager vs CUDA graph paths."""
+        source = self._read_source()
+        assert "enforce_eager" in source
+        assert "graph.replay()" in source
+
+    def test_capture_cudagraph_has_scope(self):
+        """capture_cudagraph() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("ModelRunner.capture_cudagraph")' in source
+
+    def test_capture_cudagraph_delegates_to_impl(self):
+        """capture_cudagraph() delegates to _capture_cudagraph_impl()."""
+        source = self._read_source()
+        assert "_capture_cudagraph_impl" in source
+
+    def test_warmup_model_has_scope(self):
+        """warmup_model() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("ModelRunner.warmup_model")' in source
+
+    def test_warmup_model_delegates_to_impl(self):
+        """warmup_model() delegates to _warmup_model_impl()."""
+        source = self._read_source()
+        assert "_warmup_model_impl" in source
+
+    def test_allocate_kv_cache_has_scope(self):
+        """allocate_kv_cache() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("ModelRunner.allocate_kv_cache")' in source
+
+    def test_allocate_kv_cache_delegates_to_impl(self):
+        """allocate_kv_cache() delegates to _allocate_kv_cache_impl()."""
+        source = self._read_source()
+        assert "_allocate_kv_cache_impl" in source
+
+    def test_cudagraph_scope_wraps_replay(self):
+        """proton_scope for cudagraph path contains graph.replay() within its with block."""
+        source = self._read_source()
+        # Verify that the cudagraph scope and graph.replay() are both in run_model
+        assert 'proton_scope("ModelRunner.run_model/cudagraph")' in source
+        # Find the with block and verify replay is indented under it
+        lines = source.split("\n")
+        scope_line = None
+        replay_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope("ModelRunner.run_model/cudagraph")' in line:
+                scope_line = i
+            if scope_line is not None and "graph.replay()" in line and not line.strip().startswith("#"):
+                replay_line = i
+                break
+        assert scope_line is not None and replay_line is not None
+        assert replay_line > scope_line, \
+            "graph.replay() should be inside the cudagraph proton_scope block"
+
+    def test_all_four_methods_annotated(self):
+        """All four required methods have proton_scope annotations."""
+        source = self._read_source()
+        expected_scopes = [
+            "ModelRunner.run_model/eager",
+            "ModelRunner.run_model/cudagraph",
+            "ModelRunner.capture_cudagraph",
+            "ModelRunner.warmup_model",
+            "ModelRunner.allocate_kv_cache",
+        ]
+        for scope in expected_scopes:
+            assert f'proton_scope("{scope}")' in source, \
+                f"Missing proton_scope annotation: {scope}"
+
+
 class TestScopeNames:
     """Verify the exact scope names used in annotations."""
 

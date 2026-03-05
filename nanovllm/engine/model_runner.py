@@ -10,6 +10,7 @@ from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+from nanovllm.profiler import proton_scope
 
 
 class ModelRunner:
@@ -89,6 +90,12 @@ class ModelRunner:
         return method(*args)
 
     def warmup_model(self):
+        """Warm up the model with dummy inputs. Annotated with proton_scope."""
+        with proton_scope("ModelRunner.warmup_model"):
+            self._warmup_model_impl()
+
+    def _warmup_model_impl(self):
+        """Internal warmup logic separated for proton_scope wrapping."""
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
@@ -98,6 +105,12 @@ class ModelRunner:
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self):
+        """Allocate KV cache based on available GPU memory. Annotated with proton_scope."""
+        with proton_scope("ModelRunner.allocate_kv_cache"):
+            self._allocate_kv_cache_impl()
+
+    def _allocate_kv_cache_impl(self):
+        """Internal KV cache allocation logic separated for proton_scope wrapping."""
         config = self.config
         hf_config = config.hf_config
         free, total = torch.cuda.mem_get_info()
@@ -188,22 +201,26 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+        """Run model forward pass. Annotated with proton_scope distinguishing eager vs CUDA graph."""
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+            with proton_scope("ModelRunner.run_model/eager"):
+                return self.model.compute_logits(self.model(input_ids, positions))
         else:
-            bs = input_ids.size(0)
-            context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
-            graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
-            graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
-            graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
-            graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
-            graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            # Scope placed outside graph.replay() to avoid interference with CUDA graphs
+            with proton_scope("ModelRunner.run_model/cudagraph"):
+                bs = input_ids.size(0)
+                context = get_context()
+                graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+                graph_vars = self.graph_vars
+                graph_vars["input_ids"][:bs] = input_ids
+                graph_vars["positions"][:bs] = positions
+                graph_vars["slot_mapping"].fill_(-1)
+                graph_vars["slot_mapping"][:bs] = context.slot_mapping
+                graph_vars["context_lens"].zero_()
+                graph_vars["context_lens"][:bs] = context.context_lens
+                graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+                graph.replay()
+                return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
@@ -215,6 +232,12 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        """Capture CUDA graphs for decode batches. Annotated with proton_scope."""
+        with proton_scope("ModelRunner.capture_cudagraph"):
+            self._capture_cudagraph_impl()
+
+    def _capture_cudagraph_impl(self):
+        """Internal CUDA graph capture logic separated for proton_scope wrapping."""
         config = self.config
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
