@@ -430,3 +430,270 @@ class TestScopeNames:
         seq = Sequence([1, 2, 3])
         bm.allocate(seq)
         mock_proton.scope.assert_not_called()
+
+
+# ============================================================
+# Attention scope annotation tests (source-level verification)
+# ============================================================
+
+class TestAttentionAnnotations:
+    """Tests for proton_scope on Attention.forward() and store_kvcache.
+
+    These modules require torch, triton, flash_attn, and CUDA, so we
+    verify annotations via source code inspection.
+    """
+
+    _source_path = os.path.join(_base_dir, "layers", "attention.py")
+
+    def _read_source(self):
+        """Read the attention.py source file."""
+        with open(self._source_path) as f:
+            return f.read()
+
+    def test_imports_proton_scope(self):
+        """Attention module imports proton_scope from nanovllm.profiler."""
+        source = self._read_source()
+        assert "from nanovllm.profiler import proton_scope" in source
+
+    def test_attention_forward_has_prefill_scope(self):
+        """Attention.forward() uses proton_scope with prefill distinction."""
+        source = self._read_source()
+        assert 'proton_scope(f"Attention.forward/{phase}")' in source
+
+    def test_attention_forward_distinguishes_prefill_decode(self):
+        """Attention.forward() determines phase based on context.is_prefill."""
+        source = self._read_source()
+        assert '"prefill" if context.is_prefill else "decode"' in source
+
+    def test_store_kvcache_has_scope(self):
+        """store_kvcache() wraps the kernel call with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("store_kvcache_kernel")' in source
+
+    def test_store_kvcache_scope_wraps_kernel_call(self):
+        """proton_scope for store_kvcache wraps the store_kvcache_kernel call."""
+        source = self._read_source()
+        lines = source.split("\n")
+        scope_line = None
+        kernel_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope("store_kvcache_kernel")' in line:
+                scope_line = i
+            if scope_line is not None and "store_kvcache_kernel[(N,)]" in line:
+                kernel_line = i
+                break
+        assert scope_line is not None and kernel_line is not None
+        assert kernel_line > scope_line, \
+            "store_kvcache_kernel call should be inside the proton_scope block"
+
+    def test_attention_scope_wraps_flash_attn(self):
+        """proton_scope in Attention.forward() wraps the flash_attn calls."""
+        source = self._read_source()
+        lines = source.split("\n")
+        scope_line = None
+        flash_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope(f"Attention.forward/{phase}")' in line:
+                scope_line = i
+            if scope_line is not None and "flash_attn_varlen_func" in line:
+                flash_line = i
+                break
+        assert scope_line is not None and flash_line is not None
+        assert flash_line > scope_line
+
+
+# ============================================================
+# Sampler scope annotation tests (source-level verification)
+# ============================================================
+
+class TestSamplerAnnotations:
+    """Tests for proton_scope on Sampler.forward().
+
+    Sampler requires torch with CUDA, so we verify via source code inspection.
+    """
+
+    _source_path = os.path.join(_base_dir, "layers", "sampler.py")
+
+    def _read_source(self):
+        """Read the sampler.py source file."""
+        with open(self._source_path) as f:
+            return f.read()
+
+    def test_imports_proton_scope(self):
+        """Sampler module imports proton_scope from nanovllm.profiler."""
+        source = self._read_source()
+        assert "from nanovllm.profiler import proton_scope" in source
+
+    def test_forward_has_scope(self):
+        """Sampler.forward() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("Sampler.forward")' in source
+
+    def test_forward_delegates_to_impl(self):
+        """Sampler.forward() delegates to _forward_impl()."""
+        source = self._read_source()
+        assert "_forward_impl" in source
+
+    def test_torch_compile_on_impl(self):
+        """torch.compile is applied to _forward_impl, not forward."""
+        source = self._read_source()
+        # @torch.compile should appear before _forward_impl, not before forward
+        lines = source.split("\n")
+        compile_line = None
+        impl_line = None
+        for i, line in enumerate(lines):
+            if "@torch.compile" in line:
+                compile_line = i
+            if compile_line is not None and "_forward_impl" in line and "def " in line:
+                impl_line = i
+                break
+        assert compile_line is not None and impl_line is not None
+        assert impl_line == compile_line + 1, \
+            "@torch.compile should be directly above _forward_impl"
+
+
+# ============================================================
+# Embed/Head scope annotation tests (source-level verification)
+# ============================================================
+
+class TestEmbedHeadAnnotations:
+    """Tests for proton_scope on VocabParallelEmbedding and ParallelLMHead.
+
+    These modules require torch.distributed, so we verify via source code inspection.
+    """
+
+    _source_path = os.path.join(_base_dir, "layers", "embed_head.py")
+
+    def _read_source(self):
+        """Read the embed_head.py source file."""
+        with open(self._source_path) as f:
+            return f.read()
+
+    def test_imports_proton_scope(self):
+        """embed_head module imports proton_scope from nanovllm.profiler."""
+        source = self._read_source()
+        assert "from nanovllm.profiler import proton_scope" in source
+
+    def test_vocab_parallel_embedding_has_scope(self):
+        """VocabParallelEmbedding.forward() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("VocabParallelEmbedding.forward")' in source
+
+    def test_parallel_lm_head_has_scope(self):
+        """ParallelLMHead.forward() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("ParallelLMHead.forward")' in source
+
+    def test_embedding_scope_wraps_f_embedding(self):
+        """proton_scope in VocabParallelEmbedding wraps the F.embedding call."""
+        source = self._read_source()
+        lines = source.split("\n")
+        scope_line = None
+        embed_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope("VocabParallelEmbedding.forward")' in line:
+                scope_line = i
+            if scope_line is not None and "F.embedding" in line:
+                embed_line = i
+                break
+        assert scope_line is not None and embed_line is not None
+        assert embed_line > scope_line
+
+    def test_lm_head_scope_wraps_f_linear(self):
+        """proton_scope in ParallelLMHead wraps the F.linear call."""
+        source = self._read_source()
+        lines = source.split("\n")
+        scope_line = None
+        linear_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope("ParallelLMHead.forward")' in line:
+                scope_line = i
+            if scope_line is not None and "F.linear" in line:
+                linear_line = i
+                break
+        assert scope_line is not None and linear_line is not None
+        assert linear_line > scope_line
+
+
+# ============================================================
+# Qwen3 model scope annotation tests (source-level verification)
+# ============================================================
+
+class TestQwen3Annotations:
+    """Tests for proton_scope on Qwen3DecoderLayer, Qwen3Attention, and Qwen3MLP.
+
+    These modules require transformers, torch, and CUDA, so we verify via
+    source code inspection.
+    """
+
+    _source_path = os.path.join(_base_dir, "models", "qwen3.py")
+
+    def _read_source(self):
+        """Read the qwen3.py source file."""
+        with open(self._source_path) as f:
+            return f.read()
+
+    def test_imports_proton_scope(self):
+        """Qwen3 module imports proton_scope from nanovllm.profiler."""
+        source = self._read_source()
+        assert "from nanovllm.profiler import proton_scope" in source
+
+    def test_qwen3_attention_has_scope(self):
+        """Qwen3Attention.forward() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("Qwen3Attention.forward")' in source
+
+    def test_qwen3_mlp_has_scope(self):
+        """Qwen3MLP.forward() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("Qwen3MLP.forward")' in source
+
+    def test_qwen3_decoder_layer_has_scope(self):
+        """Qwen3DecoderLayer.forward() is wrapped with proton_scope."""
+        source = self._read_source()
+        assert 'proton_scope("Qwen3DecoderLayer.forward")' in source
+
+    def test_attention_scope_wraps_qkv_proj(self):
+        """proton_scope in Qwen3Attention wraps the qkv_proj call."""
+        source = self._read_source()
+        lines = source.split("\n")
+        scope_line = None
+        proj_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope("Qwen3Attention.forward")' in line:
+                scope_line = i
+            if scope_line is not None and "self.qkv_proj" in line:
+                proj_line = i
+                break
+        assert scope_line is not None and proj_line is not None
+        assert proj_line > scope_line
+
+    def test_decoder_layer_scope_wraps_attn_and_mlp(self):
+        """proton_scope in Qwen3DecoderLayer wraps both self_attn and mlp calls."""
+        source = self._read_source()
+        lines = source.split("\n")
+        scope_line = None
+        attn_line = None
+        mlp_line = None
+        for i, line in enumerate(lines):
+            if 'proton_scope("Qwen3DecoderLayer.forward")' in line:
+                scope_line = i
+            if scope_line is not None and "self.self_attn(" in line:
+                attn_line = i
+            if scope_line is not None and "self.mlp(" in line:
+                mlp_line = i
+        assert scope_line is not None
+        assert attn_line is not None and attn_line > scope_line
+        assert mlp_line is not None and mlp_line > scope_line
+
+    def test_all_three_qwen3_methods_annotated(self):
+        """All three Qwen3 classes have proton_scope annotations."""
+        source = self._read_source()
+        expected_scopes = [
+            "Qwen3Attention.forward",
+            "Qwen3MLP.forward",
+            "Qwen3DecoderLayer.forward",
+        ]
+        for scope in expected_scopes:
+            assert f'proton_scope("{scope}")' in source, \
+                f"Missing proton_scope annotation: {scope}"
