@@ -120,7 +120,6 @@ class TestInitialization:
         assert not p._active
         assert p._session_id is None
         assert p._current_phase == 0
-        assert p._output_files == []
 
 
 # ============================================================
@@ -394,3 +393,199 @@ class TestOutputNaming:
         p.start()
         call_args = mock_proton.start.call_args
         assert call_args[0][0] == "/tmp/out/proton_rank3"
+
+
+# ============================================================
+# Periodic flushing sequence tests (US-002)
+# ============================================================
+
+class TestPeriodicFlushingSequence:
+    """Tests for multi-cycle periodic flushing call sequences."""
+
+    def test_three_cycle_call_sequence(self, mock_proton):
+        """Verify exact call sequence over 3 start/stop cycles."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+
+        # Cycle 1: start creates session
+        p.start()
+        assert mock_proton.start.call_count == 1
+        assert mock_proton.activate.call_count == 0
+        p.stop()
+        assert mock_proton.deactivate.call_count == 1
+        assert mock_proton.data.advance_phase.call_count == 1
+
+        # Cycle 2: start reactivates
+        p.start()
+        assert mock_proton.start.call_count == 1  # no new session
+        assert mock_proton.activate.call_count == 1
+        p.stop()
+        assert mock_proton.deactivate.call_count == 2
+        assert mock_proton.data.advance_phase.call_count == 2
+
+        # Cycle 3: start reactivates again
+        p.start()
+        assert mock_proton.activate.call_count == 2
+        p.stop()
+        assert mock_proton.deactivate.call_count == 3
+        assert mock_proton.data.advance_phase.call_count == 3
+
+        # Session still alive — finalize not called yet
+        mock_proton.finalize.assert_not_called()
+        assert p._current_phase == 3
+
+    def test_all_deactivate_calls_have_flushing_true(self, mock_proton):
+        """Every deactivate() call must pass flushing=True."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        for _ in range(5):
+            p.start()
+            p.stop()
+        for call in mock_proton.deactivate.call_args_list:
+            assert call[1]["flushing"] is True
+
+    def test_session_id_persists_across_cycles(self, mock_proton):
+        """Session ID stays the same across all cycles."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        p.start()
+        sid = p._session_id
+        p.stop()
+        p.start()
+        assert p._session_id == sid
+        p.stop()
+        assert p._session_id == sid
+
+    def test_activate_uses_correct_session_id(self, mock_proton):
+        """activate() is called with the session ID from start()."""
+        mock_proton.start.return_value = 99
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        p.start()
+        p.stop()
+        p.start()
+        mock_proton.activate.assert_called_with(session=99)
+
+    def test_non_periodic_no_activate_or_deactivate(self, mock_proton):
+        """Normal mode never calls activate() or deactivate()."""
+        mock_proton.start.side_effect = [42, 43]
+        p = _make_profiler(mock_proton)
+        p.start()
+        p.stop()
+        p.start()
+        p.stop()
+        mock_proton.activate.assert_not_called()
+        mock_proton.deactivate.assert_not_called()
+        assert mock_proton.finalize.call_count == 2
+
+    def test_shutdown_after_cycles_finalizes_once(self, mock_proton):
+        """shutdown() after multiple cycles calls finalize() exactly once."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        p.start()
+        p.stop()
+        p.start()
+        p.stop()
+        p.shutdown()
+        mock_proton.finalize.assert_called_once_with(session=42)
+
+    def test_shutdown_while_active_stops_then_finalizes(self, mock_proton):
+        """shutdown() while active: deactivate + advance_phase + finalize."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        p.start()
+        p.shutdown()
+        # stop() called first
+        mock_proton.deactivate.assert_called_once()
+        mock_proton.data.advance_phase.assert_called_once()
+        # then finalize
+        mock_proton.finalize.assert_called_once_with(session=42)
+        assert not p._active
+        assert not p._session_created
+
+    def test_double_shutdown_is_safe(self, mock_proton):
+        """Calling shutdown() twice does not raise or double-finalize."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        p.start()
+        p.stop()
+        p.shutdown()
+        p.shutdown()  # second call should be no-op
+        mock_proton.finalize.assert_called_once()
+
+
+# ============================================================
+# Phase tracking and output file scanning tests (US-002)
+# ============================================================
+
+class TestPhaseTracking:
+    """Tests for phase tracking and output file scanning."""
+
+    def test_phase_starts_at_zero(self, mock_proton):
+        """Initial phase is 0."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        assert p._current_phase == 0
+
+    def test_phase_increments_on_stop(self, mock_proton):
+        """Phase increments by 1 on each stop() in periodic mode."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        for expected in range(1, 4):
+            p.start()
+            p.stop()
+            assert p._current_phase == expected
+
+    def test_phase_unchanged_in_normal_mode(self, mock_proton):
+        """Phase stays at 0 in normal mode."""
+        mock_proton.start.side_effect = [42, 43]
+        p = _make_profiler(mock_proton)
+        p.start()
+        p.stop()
+        assert p._current_phase == 0
+
+    def test_get_status_phase_after_cycles(self, mock_proton):
+        """get_status() reports correct phase after multiple cycles."""
+        p = _make_profiler(mock_proton, mode="periodic_flushing")
+        for _ in range(3):
+            p.start()
+            p.stop()
+        status = p.get_status()
+        assert status["current_phase"] == 3
+
+    def test_scan_output_files_empty_dir(self, mock_proton, tmp_path):
+        """_scan_output_files() returns empty list for empty directory."""
+        p = _make_profiler(mock_proton, output_dir=str(tmp_path))
+        assert p._scan_output_files() == []
+
+    def test_scan_output_files_nonexistent_dir(self, mock_proton):
+        """_scan_output_files() returns empty list for nonexistent directory."""
+        p = _make_profiler(mock_proton, output_dir="/nonexistent/dir")
+        assert p._scan_output_files() == []
+
+    def test_scan_output_files_filters_by_rank(self, mock_proton, tmp_path):
+        """_scan_output_files() only returns files for this rank."""
+        # Create files for rank 0 and rank 1
+        (tmp_path / "proton_rank0.hatchet").write_text("data")
+        (tmp_path / "proton_rank0.part_1.hatchet").write_text("data")
+        (tmp_path / "proton_rank1.hatchet").write_text("data")
+        (tmp_path / "other_file.txt").write_text("data")
+
+        p = _make_profiler(mock_proton, output_dir=str(tmp_path), rank=0)
+        files = p._scan_output_files()
+        assert len(files) == 2
+        assert all("proton_rank0" in f for f in files)
+
+    def test_scan_output_files_sorted(self, mock_proton, tmp_path):
+        """_scan_output_files() returns files in sorted order."""
+        (tmp_path / "proton_rank0.part_2.hatchet").write_text("data")
+        (tmp_path / "proton_rank0.hatchet").write_text("data")
+        (tmp_path / "proton_rank0.part_1.hatchet").write_text("data")
+
+        p = _make_profiler(mock_proton, output_dir=str(tmp_path), rank=0)
+        files = p._scan_output_files()
+        filenames = [os.path.basename(f) for f in files]
+        assert filenames == [
+            "proton_rank0.hatchet",
+            "proton_rank0.part_1.hatchet",
+            "proton_rank0.part_2.hatchet",
+        ]
+
+    def test_get_status_includes_scanned_files(self, mock_proton, tmp_path):
+        """get_status() output_files comes from scanning the output directory."""
+        (tmp_path / "proton_rank0.hatchet").write_text("data")
+        p = _make_profiler(mock_proton, output_dir=str(tmp_path), rank=0)
+        status = p.get_status()
+        assert len(status["output_files"]) == 1
+        assert "proton_rank0.hatchet" in status["output_files"][0]

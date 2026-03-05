@@ -4,6 +4,7 @@ Provides GPU kernel-level profiling via Triton's Proton profiler.
 Fully independent from vLLM — no vLLM imports or dependencies.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Literal
 
@@ -77,7 +78,6 @@ class ProtonProfiler:
         self._periodic_mode = mode is not None and mode.startswith("periodic_flushing")
         self._session_created = False
         self._current_phase = 0
-        self._output_files: list[str] = []
 
     def _output_name(self) -> str:
         """Build the output file name (without extension) for this rank.
@@ -169,8 +169,29 @@ class ProtonProfiler:
         """Return whether profiling is currently active."""
         return self._active
 
+    def _scan_output_files(self) -> list[str]:
+        """Scan the output directory for files produced by this rank.
+
+        Filters by the "proton_rank{N}" prefix so multi-rank setups
+        only report files belonging to this rank.
+
+        Returns:
+            Sorted list of output file paths for this rank.
+        """
+        prefix = f"proton_rank{self._rank}"
+        if not os.path.isdir(self._output_dir):
+            return []
+        files = [
+            os.path.join(self._output_dir, f)
+            for f in sorted(os.listdir(self._output_dir))
+            if f.startswith(prefix)
+        ]
+        return files
+
     def get_status(self) -> dict:
         """Return current profiler status as a plain dict.
+
+        Scans the output directory for files produced by this rank.
 
         Returns:
             Dict with keys: active, current_phase, output_dir, output_files.
@@ -179,5 +200,5 @@ class ProtonProfiler:
             "active": self._active,
             "current_phase": self._current_phase,
             "output_dir": self._output_dir,
-            "output_files": list(self._output_files),
+            "output_files": self._scan_output_files(),
         }
