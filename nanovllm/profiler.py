@@ -65,6 +65,7 @@ class ProtonProfiler:
 
         self._proton = proton
         self._output_dir = output_dir
+        os.makedirs(output_dir, exist_ok=True)
         self._rank = rank
         self._context = context
         self._data = data
